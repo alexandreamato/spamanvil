@@ -288,4 +288,36 @@ class CommentProcessorTest extends WP_UnitTestCase {
 		$this->assertSame( 'spam', wp_get_comment_status( $comment_id ) );
 		$this->assertSame( '', get_comment_meta( $comment_id, SpamAnvil_Queue::MODERATED_META, true ) );
 	}
+
+	// --- 1.21.0: WordPress' own Disallowed Comment Keys are respected ------------
+
+	public function test_comment_trashed_by_disallowed_keys_is_left_alone() {
+		// Settings → Discussion → Disallowed Comment Keys sends a matching comment
+		// (by IP, email, name, URL or words) to the trash at submission. The site
+		// owner decided; the traps and heuristics must not touch it, and it must
+		// not reach the queue.
+		$_POST['spamanvil_hp'] = 'http://bot-filled.example'; // Would otherwise be marked spam.
+		$comment_id = self::factory()->comment->create( array(
+			'comment_approved'     => 'trash',
+			'comment_author'       => 'Casino Bonus',
+			'comment_author_email' => 'blocked@example.com',
+			'comment_content'      => 'Cheap pills, click here.',
+		) );
+
+		$this->processor->process_new_comment( $comment_id, 'trash' );
+
+		$this->assertSame( 'trash', wp_get_comment_status( $comment_id ) );
+		$this->assertSame( 0, $this->queued_count( $comment_id ) );
+		$this->assertSame( 0, (int) ( new SpamAnvil_Stats() )->get_total( 'honeypot_blocked' ) );
+	}
+
+	public function test_open_mode_holds_comments_while_the_queue_waits_for_a_rate_limit() {
+		update_option( 'spamanvil_mode', 'async' );
+		update_option( 'spamanvil_open_mode', '1' );
+		update_option( 'spamanvil_primary_provider', 'openai' );
+
+		$this->queue->pause( 'spamanvil_rate_limited', 'API returned HTTP 429: ...', time() + 3600 );
+
+		$this->assertSame( 0, $this->processor->hold_for_review( 1, array() ), 'Published spam would stay live for an hour — hold instead.' );
+	}
 }

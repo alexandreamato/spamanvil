@@ -64,6 +64,13 @@ abstract class SpamAnvil_Provider {
 					__( 'API returned HTTP %1$d: %2$s', 'spamanvil' ),
 					$http_code,
 					substr( $body_text, 0, 500 )
+				),
+				// The status and throttling headers let the queue tell a rate limit
+				// from an outage and wait for the right moment (1.21.0).
+				array(
+					'http_code'       => (int) $http_code,
+					'retry_after'     => (string) wp_remote_retrieve_header( $response, 'retry-after' ),
+					'ratelimit_reset' => (string) wp_remote_retrieve_header( $response, 'x-ratelimit-reset' ),
 				)
 			);
 		}

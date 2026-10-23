@@ -113,6 +113,12 @@ class SpamAnvil_Admin {
 
 		$health = array_merge( array( 'paused' => 0, 'cron_dead' => 0 ), (array) $health );
 
+		// A timed pause (rate limit) ends on its own, possibly inside the 5 minutes
+		// the check is cached — ask the queue itself before announcing it.
+		if ( ! empty( $health['paused'] ) && ! $this->queue->is_paused() ) {
+			$health['paused'] = 0;
+		}
+
 		if ( $health['stuck'] < 5 && empty( $health['no_prov'] ) && empty( $health['bad_key'] )
 			&& empty( $health['paused'] ) && empty( $health['cron_dead'] ) ) {
 			return; // Healthy enough — stay quiet.
@@ -125,6 +131,37 @@ class SpamAnvil_Admin {
 		if ( ! empty( $health['paused'] ) ) {
 			$info   = $this->queue->get_pause_info();
 			$reason = $info && ! empty( $info['message'] ) ? $info['message'] : '';
+
+			// Rate limit (1.21.0): the provider is fine and so is the plugin — the
+			// account's quota ran out. Say exactly that, or the plugin gets the blame.
+			if ( $info && 'spamanvil_rate_limited' === $info['code'] ) {
+				$until = ! empty( $info['until'] ) ? (int) $info['until'] : 0;
+				// The combined message lists every model tried; the first one says it all.
+				$first = trim( (string) strtok( $reason, '|' ) );
+				if ( strlen( $first ) > 300 ) {
+					$first = substr( $first, 0, 300 ) . '…';
+				}
+				echo '<div class="notice notice-warning"><p><strong>SpamAnvil:</strong> ';
+				esc_html_e( 'comment classification is waiting. The AI provider rejected the last requests because your account\'s request limit was reached (HTTP 429). This is a limit of the provider account, not a SpamAnvil error. New comments are held as pending and nothing is sent to the provider until the limit resets; processing then resumes by itself.', 'spamanvil' );
+				if ( $until > 0 ) {
+					echo ' ';
+					printf(
+						/* translators: %s: date and time */
+						esc_html__( 'Next attempt: %s.', 'spamanvil' ),
+						esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $until ) )
+					);
+				}
+				$hint = SpamAnvil_Provider_Factory::rate_limit_hint( $reason );
+				if ( '' !== $hint ) {
+					echo '<br>' . esc_html( $hint );
+				}
+				if ( '' !== $first ) {
+					echo '<br><em>' . esc_html( $first ) . '</em>';
+				}
+				printf( ' <a href="%s">%s</a></p></div>', esc_url( $providers_url ), esc_html__( 'Open the Providers tab', 'spamanvil' ) );
+				return;
+			}
+
 			echo '<div class="notice notice-error"><p><strong>SpamAnvil:</strong> ';
 			esc_html_e( 'comment classification is paused because of a configuration error. Fix the provider settings and processing resumes automatically.', 'spamanvil' );
 			if ( '' !== $reason ) {
@@ -1007,7 +1044,15 @@ class SpamAnvil_Admin {
 		$result = $provider->test_connection();
 
 		if ( is_wp_error( $result ) ) {
-			wp_send_json_error( $result->get_error_message() );
+			$message = $result->get_error_message();
+			// A rate limit means the key works and the plugin works — the account is
+			// out of quota. Say so, with the remedy (1.21.0).
+			if ( SpamAnvil_Provider_Factory::is_rate_limit_error( $result ) ) {
+				$message = __( 'The provider accepted the key but refused the request: the account\'s request limit was reached (HTTP 429). This is not a configuration error.', 'spamanvil' )
+					. ' ' . SpamAnvil_Provider_Factory::rate_limit_hint( $message )
+					. ' — ' . $message;
+			}
+			wp_send_json_error( $message );
 		}
 
 		// A green Test Connection proves the AI is reachable again — record it so the

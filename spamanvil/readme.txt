@@ -5,7 +5,7 @@ Tags: antispam, comment spam, spam protection, ai, moderation
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.20.1
+Stable tag: 1.21.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -137,7 +137,7 @@ The setup wizard walks you through this, but in full:
 
 1. Create an account at [OpenRouter.ai](https://openrouter.ai/) and generate an API key
 2. Paste it into the wizard, or into the OpenRouter card under **Settings > SpamAnvil > Providers**
-3. The default model setting is OpenRouter's free router chain (`openrouter/free, openrouter/auto`), so free models are tried first
+3. The default model setting is OpenRouter's free router (`openrouter/free`), so only free models are used. Note the free tier's daily request limit (see the FAQ)
 
 OpenRouter rate-limits free usage, which is plenty for a normal blog; a busy site can add credit to raise the limits.
 
@@ -182,7 +182,15 @@ No. In the default async mode, comments are held as "pending" and processed in t
 
 = What happens if the AI service is down? =
 
-SpamAnvil has built-in resilience: failed requests are retried up to 3 times with exponential backoff (1 min, 5 min, 15 min). You can also configure a fallback provider that kicks in automatically when the primary fails.
+SpamAnvil has built-in resilience: failed requests are retried up to 3 times with exponential backoff (1 min, 5 min, 15 min), and comments wait as pending meanwhile — nothing is approved without a verdict. You can also configure a fallback provider that kicks in automatically when the primary fails. A rate limit (HTTP 429) is handled differently: the queue pauses until the provider's limit resets and a notice on the admin screens explains why.
+
+= I see "HTTP 429 … Rate limit exceeded: free-models-per-day" from OpenRouter. Is SpamAnvil broken? =
+
+No — your OpenRouter account ran out of its daily quota for free models. OpenRouter allows a small number of free-model requests per day on an account that has never bought credits (50 a day at the time of writing) and far more (1,000 a day) once the account has bought at least $10 of credits. That is a one-time purchase: the free models stay free and the credits are not spent on them. To raise the limit, buy credits at openrouter.ai/settings/credits. Alternatively add a second provider (Settings → SpamAnvil → Providers → Fallback) so comments keep being classified while OpenRouter is out of quota. While the limit is in force SpamAnvil holds new comments as pending, sends nothing, and resumes by itself when the quota resets; the admin notice shows the time of the next attempt.
+
+= Can I block an IP address or email address by hand? =
+
+Yes — with WordPress itself. Settings → Discussion → "Disallowed Comment Keys" takes one entry per line and matches it against the commenter's IP address, email, name, website and the text of the comment; a match sends the comment straight to the trash at submission, before SpamAnvil (or any AI call) is involved. "Comment Moderation", just above it, does the same but holds the comment for review instead. SpamAnvil adds the automatic part: an IP whose comments are marked as spam three times (configurable on the IP tab) — whether by the AI, by the honeypot and heuristics, or by you marking the comment as spam by hand — is blocked at the door for 24 hours, doubling on each repeat up to 30 days. The IP tab lists the blocked addresses.
 
 = Is my data safe? =
 
@@ -240,6 +248,14 @@ SpamAnvil is 100% free and always will be. No premium tier, no "pro" upsells. If
 8. Smart email notifications - No more one email per spam attempt: get notified only after the verdict, or a single daily digest
 
 == Changelog ==
+
+= 1.21.0 =
+* Fix: **a provider rate limit (HTTP 429) no longer floods the inbox with moderation emails.** When OpenRouter's daily quota for free models ran out (50 requests a day on an account that never bought credits), every new comment failed three times in about six minutes, was parked as "max retries", and — in Smart email mode — triggered the "comment awaiting moderation" email, one per spam comment, for the rest of the day. The comments were never approved (they stayed pending), but it looked as if SpamAnvil were letting spam through. Now, when every model in the chain answers "too many requests", the queue pauses until the moment the provider says its limit resets (from the Retry-After / X-RateLimit-Reset headers, or 15 minutes when it gives none; never longer than 24 hours), the comment goes back to the queue untouched, no attempt is used up and no email is sent. A notice on the admin screens says plainly that this is the provider account's limit and not a SpamAnvil error, shows the time of the next attempt and, for OpenRouter's free tier, what raises the limit (a one-time credit purchase, or a second provider). The pause also ends early if the provider configuration changes, and "Process Queue Now" always tries again. In Open Mode, comments are held as pending (not published) while the pause lasts, as they already were during a configuration pause.
+* Fix: Test Connection against a rate-limited account said only "API returned HTTP 429"; it now says the key works and the account is out of quota, with the same remedy.
+* Fix: the evaluation log called a rate limit "LLM error"; it now says "Rate limit reached at the provider".
+* New: **marking a comment as spam by hand now counts toward blocking its IP**, exactly like an AI verdict. Three spam comments from one IP (configurable) and that IP is turned away at the door for 24 hours, doubling on each repeat. Until now only the plugin's own verdicts counted, so a spammer caught by the moderator could keep posting.
+* Fix: a comment that WordPress itself sent to the trash at submission — a match on Settings → Discussion → "Disallowed Comment Keys" (IP, email, name, URL or words) — was still run through the honeypot, time trap and heuristics and queued for analysis. The queue did notice the trash and spent no API call, but the heuristics could re-mark it as spam, undoing the site owner's own rule. It is now left alone, as a comment another plugin marked as spam already was.
+* Docs: the setup wizard said the free tier is "plenty for a normal blog" without saying what the limit is; it now explains the daily limit and that a credit purchase raises it. The readme's installation step still named the pre-1.19.0 default model chain. Two FAQ entries added: the OpenRouter 429 message, and blocking an IP or email by hand.
 
 = 1.20.1 =
 * Fix: **with a slow first model, the fallback model was never tried** (introduced in 1.20.0). The time limit gave the first model in the list all the time the run had left. When that model hung, it used up the whole budget, no time remained for the next model, and the next run started again from the first — so a healthy fallback could go unused indefinitely while the comment waited. Each call now leaves at least 8 seconds for every model still behind it in the list, so a hanging first model is cut off in time for the fallback to answer in the same run.
@@ -502,6 +518,9 @@ SpamAnvil is 100% free and always will be. No premium tier, no "pro" upsells. If
 * GDPR/LGPD privacy-first design
 
 == Upgrade Notice ==
+
+= 1.21.0 =
+If you use OpenRouter's free models, this stops the flood of "comment awaiting moderation" emails when the daily quota runs out: the queue now waits for the reset and a notice explains the limit and how to raise it. Marking a comment as spam by hand now also counts toward blocking the IP.
 
 = 1.20.1 =
 Fixes a 1.20.0 regression: when the first AI model in your list was slow, the fallback model was never tried. Recommended if you list more than one model.

@@ -890,4 +890,157 @@ class QueueTest extends WP_UnitTestCase {
 		$this->assertNotNull( $this->get_item( $recent ), 'Recent completed rows stay.' );
 		$this->assertNotNull( $this->get_item( $pending_work ), 'Unfinished work is never purged, however old.' );
 	}
+
+	// --- 1.21.0: a rate limit pauses the queue until the provider's reset --------
+
+	/**
+	 * Provider answering HTTP 429 with OpenRouter's daily-quota body (the message a
+	 * user pasted in the support forum) and a reset $reset_in seconds from now.
+	 * Other hosts (a fallback provider) get a healthy verdict when $others_succeed.
+	 */
+	private function configure_rate_limited_provider( $reset_in = 3600, $others_succeed = false ) {
+		update_option( 'spamanvil_primary_provider', 'openai' );
+		update_option( 'spamanvil_openai_api_key', ( new SpamAnvil_Encryptor() )->encrypt( 'sk-test-key' ) );
+		$reset_ms = ( time() + $reset_in ) * 1000;
+		add_filter( 'pre_http_request', function ( $preempt, $args, $url ) use ( $reset_ms, $others_succeed ) {
+			if ( $others_succeed && false === strpos( $url, 'api.openai.com' ) ) {
+				return array(
+					'headers'  => array(),
+					'body'     => wp_json_encode( array(
+						'choices' => array( array( 'message' => array( 'content' => '{"score": 95, "reason": "fallback verdict"}' ) ) ),
+					) ),
+					'response' => array( 'code' => 200, 'message' => 'OK' ),
+				);
+			}
+			return array(
+				'headers'  => array( 'x-ratelimit-reset' => (string) $reset_ms ),
+				'body'     => '{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429,"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"' . $reset_ms . '"},"limit_source":"openrouter_free_tier_daily"}}}',
+				'response' => array( 'code' => 429, 'message' => 'Too Many Requests' ),
+			);
+		}, 10, 3 );
+	}
+
+	public function test_rate_limit_pauses_the_queue_until_the_reset_without_burning_attempts_or_emails() {
+		// Before 1.21.0: status 'failed', attempts 1, and after two more runs
+		// 'max_retries' plus one moderation email per comment — for the whole day.
+		update_option( 'spamanvil_email_mode', 'smart' );
+		update_option( 'moderation_notify', 1 );
+		reset_phpmailer_instance();
+		$this->configure_rate_limited_provider( 3600 );
+		$id = $this->insert_item( array( 'comment_id' => $this->new_comment() ) );
+
+		$this->queue->process_batch();
+
+		$this->assertTrue( $this->queue->is_paused(), 'A rate limit on every model must pause the queue.' );
+		$info = $this->queue->get_pause_info();
+		$this->assertSame( 'spamanvil_rate_limited', $info['code'] );
+		$this->assertEqualsWithDelta( time() + 3600, (int) $info['until'], 120, 'The pause must end when the provider says the limit resets.' );
+		$this->assertStringContainsString( 'free-models-per-day', $info['message'] );
+
+		$row = $this->get_item( $id );
+		$this->assertSame( 'queued', $row->status, 'The item goes back untouched.' );
+		$this->assertSame( 0, (int) $row->attempts, 'A rate limit must not use up a retry attempt.' );
+		$this->assertEmpty( tests_retrieve_phpmailer_instance()->mock_sent, 'No moderation email: nobody needs to decide anything yet.' );
+	}
+
+	public function test_rate_limited_queue_runs_nothing_until_the_reset_then_resumes_by_itself() {
+		$this->configure_rate_limited_provider( 3600 );
+		$this->insert_item( array( 'comment_id' => $this->new_comment() ) );
+		$this->queue->process_batch();
+		$this->assertTrue( $this->queue->is_paused() );
+
+		global $wpdb;
+		$logs        = $wpdb->prefix . 'spamanvil_logs';
+		$rows_before = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$logs}" );
+		$this->queue->process_batch();
+		$this->assertSame( $rows_before, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$logs}" ), 'While paused, nothing is sent and nothing is logged.' );
+
+		// The reset moment arrives (the provider configuration is unchanged).
+		$paused          = get_option( 'spamanvil_queue_paused' );
+		$paused['until'] = time() - 1;
+		update_option( 'spamanvil_queue_paused', $paused, false );
+
+		$this->assertFalse( $this->queue->is_paused(), 'A timed pause ends on its own at the reset time.' );
+	}
+
+	public function test_rate_limit_on_the_primary_with_a_working_fallback_does_not_pause() {
+		$this->configure_rate_limited_provider( 3600, true );
+		update_option( 'spamanvil_fallback_provider', 'openrouter' );
+		update_option( 'spamanvil_openrouter_api_key', ( new SpamAnvil_Encryptor() )->encrypt( 'sk-or-test' ) );
+		$comment_id = $this->new_comment();
+		$id         = $this->insert_item( array( 'comment_id' => $comment_id ) );
+
+		$this->queue->process_batch();
+
+		$this->assertFalse( $this->queue->is_paused(), 'The chain still has a model that answers.' );
+		$this->assertSame( 'completed', $this->get_item( $id )->status );
+		$this->assertSame( 'spam', wp_get_comment_status( $comment_id ) );
+	}
+
+	public function test_rate_limit_still_pauses_when_the_fallback_is_misconfigured() {
+		// Primary out of quota, fallback without a key: waiting for the reset is
+		// still the right call — the item must not burn retries on either.
+		$this->configure_rate_limited_provider( 3600 );
+		update_option( 'spamanvil_fallback_provider', 'anthropic' );
+		delete_option( 'spamanvil_anthropic_api_key' );
+		$id = $this->insert_item( array( 'comment_id' => $this->new_comment() ) );
+
+		$this->queue->process_batch();
+
+		$this->assertTrue( $this->queue->is_paused() );
+		$this->assertSame( 'spamanvil_rate_limited', $this->queue->get_pause_info()['code'] );
+		$this->assertSame( 0, (int) $this->get_item( $id )->attempts );
+	}
+
+	public function test_manual_run_tries_again_despite_the_pause() {
+		$this->configure_rate_limited_provider( 3600 );
+		$this->insert_item( array( 'comment_id' => $this->new_comment() ) );
+		$this->queue->process_batch();
+		$this->assertTrue( $this->queue->is_paused() );
+
+		remove_all_filters( 'pre_http_request' );
+		$this->configure_succeeding_provider( 95 ); // Same provider; the re-encrypted key changes the config hash too.
+
+		$this->queue->process_batch( true );
+
+		$this->assertFalse( $this->queue->is_paused() );
+		$this->assertSame( 0, (int) $this->queue->get_queue_status()['queued'] );
+	}
+
+	// --- 1.21.0: a moderator's spam verdict counts toward the IP block -----------
+
+	public function test_marking_a_comment_as_spam_by_hand_counts_toward_blocking_its_ip() {
+		update_option( 'spamanvil_ip_blocking_enabled', '1' );
+		update_option( 'spamanvil_ip_block_threshold', 2 );
+		$ip_manager = new SpamAnvil_IP_Manager();
+		$this->assertFalse( $ip_manager->is_blocked( '203.0.113.9' ) );
+
+		for ( $i = 0; $i < 2; $i++ ) {
+			$comment_id = self::factory()->comment->create( array(
+				'comment_approved'  => '0',
+				'comment_author_IP' => '203.0.113.9',
+				'comment_content'   => 'Buy now ' . $i,
+			) );
+			$this->queue->on_comment_status_change( 'spam', 'unapproved', get_comment( $comment_id ) );
+		}
+
+		$this->assertTrue( $ip_manager->is_blocked( '203.0.113.9' ), 'Two spam verdicts by the moderator must block the IP like two AI verdicts would.' );
+	}
+
+	public function test_plugin_own_spam_verdict_does_not_double_count_the_ip() {
+		update_option( 'spamanvil_ip_blocking_enabled', '1' );
+		update_option( 'spamanvil_ip_block_threshold', 2 );
+		$comment_id = self::factory()->comment->create( array(
+			'comment_approved'  => '0',
+			'comment_author_IP' => '203.0.113.10',
+		) );
+
+		// process_single() records the attempt itself and runs under as_plugin().
+		SpamAnvil_Queue::as_plugin( function () use ( $comment_id ) {
+			$this->queue->on_comment_status_change( 'spam', 'unapproved', get_comment( $comment_id ) );
+		} );
+
+		global $wpdb;
+		$this->assertSame( 0, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}spamanvil_blocked_ips" ) );
+	}
 }

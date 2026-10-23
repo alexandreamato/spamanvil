@@ -355,6 +355,128 @@ class SpamAnvil_Provider_Factory {
 	}
 
 	/**
+	 * Whether a provider error is a rate limit: the provider is up but refusing
+	 * requests for now (HTTP 429, or a throttling/quota message in the body).
+	 *
+	 * A rate limit is not an outage. On OpenRouter's free tier the daily quota
+	 * (50 requests on an account that never bought credits) runs out for the rest
+	 * of the day, so retrying each item on the normal 1/5/15-minute backoff only
+	 * burns its attempts and then emails the moderator about every single comment.
+	 * The queue pauses instead — see SpamAnvil_Queue::pause() with $until (1.21.0).
+	 *
+	 * Pure, unit-tested (tests/unit/RateLimitTest.php).
+	 *
+	 * @param mixed $error Result from a provider call.
+	 * @return bool
+	 */
+	public static function is_rate_limit_error( $error ) {
+		if ( ! is_wp_error( $error ) ) {
+			return false;
+		}
+
+		$data = $error->get_error_data();
+		if ( is_array( $data ) && isset( $data['http_code'] ) && 429 === (int) $data['http_code'] ) {
+			return true;
+		}
+
+		// Some gateways answer HTTP 200 with the error in the body; others are
+		// reached through a proxy that drops the status. Recognize the message.
+		return (bool) preg_match(
+			'/\bHTTP 429\b|"code"\s*:\s*429\b|rate.?limit|too many requests|resource_exhausted|quota exceeded|exceeded your current quota|requests per (?:minute|day)/i',
+			(string) $error->get_error_message()
+		);
+	}
+
+	/**
+	 * When a rate-limited provider is worth asking again.
+	 *
+	 * Reads, in order: the Retry-After header (seconds or an HTTP date), the
+	 * X-RateLimit-Reset header (OpenRouter sends Unix milliseconds, others
+	 * seconds), the same reset value echoed inside the error body, and otherwise
+	 * $fallback_seconds. The result is clamped to [now + 1 minute, now + 24 hours]: a daily
+	 * quota is the longest wait that makes sense, and anything under a minute
+	 * would only fail again.
+	 *
+	 * @param mixed $error   WP_Error from the provider (or a message string).
+	 * @param int   $now     Current Unix time.
+	 * @param int   $fallback_seconds Seconds to wait when the provider gave no hint.
+	 * @return int Unix time.
+	 */
+	public static function rate_limit_retry_at( $error, $now, $fallback_seconds = 900 ) {
+		$now  = (int) $now;
+		$data = is_wp_error( $error ) ? $error->get_error_data() : null;
+		$data = is_array( $data ) ? $data : array();
+		$msg  = is_wp_error( $error ) ? (string) $error->get_error_message() : (string) $error;
+		$at   = 0;
+
+		// isset, not empty: "Retry-After: 0" is a real answer (try again now → in a minute).
+		if ( isset( $data['retry_after'] ) && '' !== trim( (string) $data['retry_after'] ) ) {
+			$retry_after = trim( (string) $data['retry_after'] );
+			if ( ctype_digit( $retry_after ) ) {
+				$at = $now + (int) $retry_after;
+			} else {
+				$parsed = strtotime( $retry_after );
+				$at     = $parsed ? (int) $parsed : 0;
+			}
+		}
+
+		if ( ! $at && ! empty( $data['ratelimit_reset'] ) ) {
+			$at = self::epoch_from_reset_header( $data['ratelimit_reset'] );
+		}
+
+		if ( ! $at && preg_match( '/X-RateLimit-Reset\\\\?"?\s*:\s*\\\\?"?(\d{9,16})/i', $msg, $m ) ) {
+			$at = self::epoch_from_reset_header( $m[1] );
+		}
+
+		if ( ! $at ) {
+			$at = $now + max( 60, (int) $fallback_seconds );
+		}
+
+		return (int) max( $now + 60, min( $now + 86400, $at ) );
+	}
+
+	/**
+	 * A reset header as a Unix time in seconds. Values above 1e11 are taken as
+	 * milliseconds (OpenRouter), anything non-numeric as unknown.
+	 *
+	 * @param mixed $value Header value.
+	 * @return int Unix time, or 0.
+	 */
+	private static function epoch_from_reset_header( $value ) {
+		$value = trim( (string) $value );
+		if ( '' === $value || ! ctype_digit( $value ) ) {
+			return 0;
+		}
+		$number = (float) $value;
+		if ( $number > 1e11 ) {
+			$number = $number / 1000;
+		}
+		return (int) $number;
+	}
+
+	/**
+	 * What the admin can do about a rate limit, when the message is one we
+	 * recognize. The numbers themselves are left to the provider's own message
+	 * (shown next to this hint), since they change.
+	 *
+	 * @param string $message The provider's error message.
+	 * @return string Plain text, or '' when there is nothing specific to say.
+	 */
+	public static function rate_limit_hint( $message ) {
+		$message = (string) $message;
+
+		if ( preg_match( '/free-models-per-day|openrouter_free_tier_daily|free model requests per day/i', $message ) ) {
+			return __( 'This is OpenRouter\'s daily quota for free models. It is small on an account that has never bought credits and much larger once the account has bought credits at least once (a one-time purchase; the free models stay free, the credits are not spent on them). To raise it, buy credits at openrouter.ai/settings/credits. Alternatively, add a second provider on the Providers tab so comments are classified while OpenRouter is out of quota.', 'spamanvil' );
+		}
+
+		if ( preg_match( '/free-models-per-min|per minute/i', $message ) ) {
+			return __( 'This is a per-minute limit. It clears on its own within a minute or two; no action needed.', 'spamanvil' );
+		}
+
+		return '';
+	}
+
+	/**
 	 * Whether a custom endpoint would send comments unencrypted over the internet.
 	 *
 	 * Plain http:// is fine for a model on the same machine or local network (a

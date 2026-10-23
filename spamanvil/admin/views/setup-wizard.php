@@ -41,7 +41,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 			<div class="spamanvil-step-body">
 				<h2><?php esc_html_e( 'Get a free API key', 'spamanvil' ); ?></h2>
 				<p>
-					<?php esc_html_e( 'SpamAnvil asks an AI model to judge each comment, so it needs access to one. OpenRouter offers free models: create an account, click "Create key", and copy it. Free usage is rate-limited, which is plenty for a normal blog. SpamAnvil uses only free models unless you add a paid one yourself on the Providers tab.', 'spamanvil' ); ?>
+					<?php esc_html_e( 'SpamAnvil asks an AI model to judge each comment, so it needs access to one. OpenRouter offers free models: create an account, click "Create key", and copy it. Free usage has a daily request limit, small on an account that has never bought credits and much larger once it has (a one-time purchase; the free models stay free). SpamAnvil\'s honeypot, time trap and heuristics stop the obvious spam before any request is made, so the small limit suits a quiet blog; a heavily spammed site will hit it and see a notice explaining what to do. SpamAnvil uses only free models unless you add a paid one yourself on the Providers tab.', 'spamanvil' ); ?>
 				</p>
 				<a class="button button-secondary" href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">
 					<?php esc_html_e( 'Open openrouter.ai/keys', 'spamanvil' ); ?>

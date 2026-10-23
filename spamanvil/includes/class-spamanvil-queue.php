@@ -244,10 +244,17 @@ class SpamAnvil_Queue {
 	 * as soon as the configuration changes, so the admin never has to "unpause"
 	 * manually — fixing the key/provider is enough.
 	 *
+	 * A pause can also be timed (1.21.0): a rate limit (HTTP 429) is not a
+	 * configuration problem, so it ends by itself at $until — the moment the
+	 * provider said its quota resets — or earlier if the configuration changes
+	 * (another provider added, for instance).
+	 *
 	 * @param string $code    WP_Error code that caused the pause.
 	 * @param string $message Human-readable reason (shown in the health notice).
+	 * @param int    $until   Unix time at which the pause ends by itself; 0 = only
+	 *                        when the provider configuration changes.
 	 */
-	public function pause( $code, $message ) {
+	public function pause( $code, $message, $until = 0 ) {
 		update_option(
 			'spamanvil_queue_paused',
 			array(
@@ -255,6 +262,7 @@ class SpamAnvil_Queue {
 				'message'     => (string) $message,
 				'config_hash' => $this->provider_factory->get_config_hash(),
 				'paused_at'   => time(),
+				'until'       => (int) $until,
 			),
 			false
 		);
@@ -281,13 +289,19 @@ class SpamAnvil_Queue {
 			return false;
 		}
 
+		// A timed pause (rate limit) is over once the provider's quota has reset.
+		if ( ! empty( $paused['until'] ) && time() >= (int) $paused['until'] ) {
+			$this->resume();
+			return false;
+		}
+
 		return true;
 	}
 
 	/**
 	 * Pause details for the admin health notice, or null when not paused.
 	 *
-	 * @return array|null { code, message, paused_at }
+	 * @return array|null { code, message, paused_at, until }
 	 */
 	public function get_pause_info() {
 		$paused = get_option( 'spamanvil_queue_paused', array() );
@@ -535,6 +549,25 @@ class SpamAnvil_Queue {
 				}
 				$this->handle_failure( $item, $result->get_error_message() );
 				return 'out_of_time';
+			}
+
+			if ( is_wp_error( $result ) && 'spamanvil_rate_limited' === $result->get_error_code() ) {
+				// Every model that answered said "too many requests": the provider is up
+				// but will refuse until its quota resets — on OpenRouter's free tier,
+				// possibly for the rest of the day. Retrying on the normal backoff would
+				// burn the item's three attempts in six minutes and then email the
+				// moderator about every single comment. Instead the whole queue waits
+				// until the provider says it is worth asking again, and the item goes
+				// back untouched (1.21.0). The admin notice explains the limit.
+				$data  = $result->get_error_data();
+				$until = ( is_array( $data ) && ! empty( $data['retry_at'] ) )
+					? (int) $data['retry_at']
+					: SpamAnvil_Provider_Factory::rate_limit_retry_at( $result, time() );
+				$this->pause( 'spamanvil_rate_limited', $result->get_error_message(), $until );
+				if ( $item->id > 0 ) {
+					$this->release_items( array( $item->id ) );
+				}
+				return 'paused';
 			}
 
 			if ( is_wp_error( $result ) ) {
@@ -900,6 +933,16 @@ class SpamAnvil_Queue {
 		// of pending comments — knows a person has already looked at this comment.
 		update_comment_meta( $comment->comment_ID, self::MODERATED_META, $new_status );
 
+		// A person marking a comment as spam is the surest verdict there is: count it
+		// toward the author's IP exactly like an AI verdict, so a repeat offender who
+		// was caught by hand is blocked at the door next time (1.21.0).
+		if ( 'spam' === $new_status ) {
+			$ip = $this->ip_manager->get_comment_ip( $comment->comment_ID );
+			if ( ! empty( $ip ) ) {
+				$this->ip_manager->record_spam_attempt( $ip );
+			}
+		}
+
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$wpdb->query( $wpdb->prepare(
@@ -978,7 +1021,9 @@ class SpamAnvil_Queue {
 			return new WP_Error( 'spamanvil_no_provider', $error_msg );
 		}
 
-		$all_permanent = true;
+		$all_permanent    = true;
+		$all_rate_limited = true; // Until a failure that is not a rate limit (or a permanent one) shows up.
+		$earliest_retry   = 0;
 
 		$model_lists = $this->model_lists( $chain );
 		$counts      = array_map( 'count', $model_lists );
@@ -1007,7 +1052,8 @@ class SpamAnvil_Queue {
 						'heuristic_details' => '',
 					) );
 					if ( ! SpamAnvil_Provider_Factory::is_permanent_config_error_code( $provider->get_error_code() ) ) {
-						$all_permanent = false;
+						$all_permanent    = false;
+						$all_rate_limited = false;
 					}
 					continue 2; // Next provider.
 				}
@@ -1035,13 +1081,22 @@ class SpamAnvil_Queue {
 				$last_error    = $result;
 				$error_msg     = $result->get_error_message();
 				$errors[]      = $slug . ( '' !== $model ? '/' . $model : '' ) . ': ' . $error_msg;
+				$rate_limited  = SpamAnvil_Provider_Factory::is_rate_limit_error( $result );
+				if ( $rate_limited ) {
+					$retry_at       = SpamAnvil_Provider_Factory::rate_limit_retry_at( $result, time() );
+					$earliest_retry = $earliest_retry ? min( $earliest_retry, $retry_at ) : $retry_at;
+				} else {
+					$all_rate_limited = false;
+				}
 				$this->stats->increment( 'llm_errors' );
 				$this->stats->log_evaluation( array(
 					'comment_id'         => $item->comment_id,
 					'score'              => null,
 					'provider'           => $slug,
 					'model'              => $model,
-					'reason'             => 'LLM error (trying next model/provider): ' . $error_msg,
+					'reason'             => ( $rate_limited
+						? 'Rate limit reached at the provider (not a SpamAnvil failure — see the notice on the admin screens; trying next model/provider): '
+						: 'LLM error (trying next model/provider): ' ) . $error_msg,
 					'heuristic_score'    => $item->heuristic_score,
 					'heuristic_details'  => '',
 					'processing_time_ms' => $elapsed,
@@ -1063,6 +1118,10 @@ class SpamAnvil_Queue {
 
 		if ( $all_permanent && ! empty( $errors ) ) {
 			return new WP_Error( 'spamanvil_config_error', $combined );
+		}
+
+		if ( $all_rate_limited && $earliest_retry > 0 ) {
+			return new WP_Error( 'spamanvil_rate_limited', $combined, array( 'retry_at' => $earliest_retry ) );
 		}
 
 		return new WP_Error( 'spamanvil_all_providers_failed', $combined );
@@ -1181,8 +1240,10 @@ class SpamAnvil_Queue {
 			return new WP_Error( 'spamanvil_no_provider', $error_msg );
 		}
 
-		$all_permanent = true;
-		$out_of_time   = false;
+		$all_permanent    = true;
+		$all_rate_limited = true;
+		$earliest_retry   = 0;
+		$out_of_time      = false;
 
 		$model_lists = $this->model_lists( $chain );
 		$counts      = array_map( 'count', $model_lists );
@@ -1207,7 +1268,8 @@ class SpamAnvil_Queue {
 						'heuristic_details' => '',
 					) );
 					if ( ! SpamAnvil_Provider_Factory::is_permanent_config_error_code( $provider->get_error_code() ) ) {
-						$all_permanent = false;
+						$all_permanent    = false;
+						$all_rate_limited = false;
 					}
 					continue 2; // Creation failures are per-provider — next provider.
 				}
@@ -1229,13 +1291,20 @@ class SpamAnvil_Queue {
 					$all_permanent = false;
 					$error_msg     = $result->get_error_message();
 					$errors[]      = $slug . ( '' !== $model ? '/' . $model : '' ) . ': ' . $error_msg;
+					$rate_limited  = SpamAnvil_Provider_Factory::is_rate_limit_error( $result );
+					if ( $rate_limited ) {
+						$retry_at       = SpamAnvil_Provider_Factory::rate_limit_retry_at( $result, time() );
+						$earliest_retry = $earliest_retry ? min( $earliest_retry, $retry_at ) : $retry_at;
+					} else {
+						$all_rate_limited = false;
+					}
 					$this->stats->increment( 'llm_errors' );
 					$this->stats->log_evaluation( array(
 						'comment_id'         => $item->comment_id,
 						'score'              => null,
 						'provider'           => $slug,
 						'model'              => $model,
-						'reason'             => 'Anvil Mode — LLM error: ' . $error_msg,
+						'reason'             => ( $rate_limited ? 'Anvil Mode — rate limit reached at the provider: ' : 'Anvil Mode — LLM error: ' ) . $error_msg,
 						'heuristic_score'    => $item->heuristic_score,
 						'heuristic_details'  => '',
 						'processing_time_ms' => $elapsed,
@@ -1269,6 +1338,10 @@ class SpamAnvil_Queue {
 
 			if ( $all_permanent && ! empty( $errors ) ) {
 				return new WP_Error( 'spamanvil_config_error', $combined );
+			}
+
+			if ( $all_rate_limited && $earliest_retry > 0 ) {
+				return new WP_Error( 'spamanvil_rate_limited', $combined, array( 'retry_at' => $earliest_retry ) );
 			}
 
 			return new WP_Error( 'spamanvil_all_providers_failed', $combined );

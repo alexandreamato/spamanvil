@@ -5,7 +5,7 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: SpamAnvil 1.20.1\n"
+"Project-Id-Version: SpamAnvil 1.21.0\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/spamanvil\n"
 "POT-Creation-Date: 2026-08-16T23:02:48+00:00\n"
 "PO-Revision-Date: 2026-02-14 19:00-0300\n"
@@ -1369,19 +1369,28 @@ msgstr "Ir para as configurações"
 msgid "Get a free API key"
 msgstr "Obtenha uma chave de API gratuita"
 
-#: admin/views/setup-wizard.php:44
+#: admin/views/setup-wizard.php
 msgid ""
 "SpamAnvil asks an AI model to judge each comment, so it needs access to one. "
 "OpenRouter offers free models: create an account, click \"Create key\", and "
-"copy it. Free usage is rate-limited, which is plenty for a normal blog. "
-"SpamAnvil uses only free models unless you add a paid one yourself on the "
-"Providers tab."
+"copy it. Free usage has a daily request limit, small on an account that has "
+"never bought credits and much larger once it has (a one-time purchase; the "
+"free models stay free). SpamAnvil's honeypot, time trap and heuristics stop "
+"the obvious spam before any request is made, so the small limit suits a "
+"quiet blog; a heavily spammed site will hit it and see a notice explaining "
+"what to do. SpamAnvil uses only free models unless you add a paid one "
+"yourself on the Providers tab."
 msgstr ""
 "O SpamAnvil pede a um modelo de IA que julgue cada comentário, então precisa "
 "de acesso a um. O OpenRouter oferece modelos gratuitos: crie uma conta, "
-"clique em \"Create key\" e copie a chave. O uso gratuito tem limite de "
-"requisições, o que é suficiente para um blog comum. O SpamAnvil usa só "
-"modelos gratuitos, a menos que você mesmo adicione um pago na aba Provedores."
+"clique em \"Create key\" e copie a chave. O uso gratuito tem um limite "
+"diário de requisições, pequeno numa conta que nunca comprou créditos e bem "
+"maior depois que comprou (uma compra única; os modelos gratuitos continuam "
+"gratuitos). O honeypot, a armadilha de tempo e as heurísticas do SpamAnvil "
+"barram o spam óbvio antes de qualquer requisição, então o limite pequeno "
+"serve a um blog tranquilo; um site muito atacado vai esbarrar nele e ver um "
+"aviso explicando o que fazer. O SpamAnvil usa só modelos gratuitos, a menos "
+"que você mesmo adicione um pago na aba Provedores."
 
 #: admin/views/setup-wizard.php:47
 msgid "Open openrouter.ai/keys"
@@ -1694,3 +1703,24 @@ msgstr "O serviço é o provedor de IA configurado no SpamAnvil, e a política d
 #: admin/views/settings-providers.php
 msgid "This address uses http://, so your API key and every comment (with the commenter's name and email) travel unencrypted over the internet. Use https:// unless the model runs on this server or your local network."
 msgstr "Este endereço usa http://, então sua chave de API e todos os comentários (com nome e e-mail de quem comentou) trafegam sem criptografia pela internet. Use https://, a menos que o modelo rode neste servidor ou na sua rede local."
+
+#: includes/class-spamanvil-provider-factory.php
+msgid "This is OpenRouter's daily quota for free models. It is small on an account that has never bought credits and much larger once the account has bought credits at least once (a one-time purchase; the free models stay free, the credits are not spent on them). To raise it, buy credits at openrouter.ai/settings/credits. Alternatively, add a second provider on the Providers tab so comments are classified while OpenRouter is out of quota."
+msgstr "Esta é a cota diária do OpenRouter para modelos gratuitos. Ela é pequena numa conta que nunca comprou créditos e bem maior depois que a conta compra créditos ao menos uma vez (uma compra única; os modelos gratuitos continuam gratuitos e os créditos não são gastos com eles). Para aumentá-la, compre créditos em openrouter.ai/settings/credits. Como alternativa, adicione um segundo provedor na aba Provedores, para que os comentários sejam classificados enquanto o OpenRouter estiver sem cota."
+
+#: includes/class-spamanvil-provider-factory.php
+msgid "This is a per-minute limit. It clears on its own within a minute or two; no action needed."
+msgstr "Este é um limite por minuto. Ele se desfaz sozinho em um ou dois minutos; nada a fazer."
+
+#: admin/class-spamanvil-admin.php
+msgid "comment classification is waiting. The AI provider rejected the last requests because your account's request limit was reached (HTTP 429). This is a limit of the provider account, not a SpamAnvil error. New comments are held as pending and nothing is sent to the provider until the limit resets; processing then resumes by itself."
+msgstr "a classificação de comentários está aguardando. O provedor de IA recusou as últimas requisições porque o limite de requisições da sua conta foi atingido (HTTP 429). É um limite da conta no provedor, não um erro do SpamAnvil. Comentários novos ficam retidos como pendentes e nada é enviado ao provedor até o limite zerar; depois o processamento retoma sozinho."
+
+#. translators: %s: date and time
+#: admin/class-spamanvil-admin.php
+msgid "Next attempt: %s."
+msgstr "Próxima tentativa: %s."
+
+#: admin/class-spamanvil-admin.php
+msgid "The provider accepted the key but refused the request: the account's request limit was reached (HTTP 429). This is not a configuration error."
+msgstr "O provedor aceitou a chave, mas recusou a requisição: o limite de requisições da conta foi atingido (HTTP 429). Não é um erro de configuração."

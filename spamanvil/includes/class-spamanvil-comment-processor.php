@@ -141,8 +141,11 @@ class SpamAnvil_Comment_Processor {
 			return;
 		}
 
-		// Skip if already spam.
-		if ( 'spam' === $comment_approved ) {
+		// Already decided at submission: marked spam by another plugin, or sent to
+		// the trash by WordPress' own Disallowed Comment Keys (Settings → Discussion),
+		// which match the author's IP, email, name, URL or words in the text. Nothing
+		// to analyze, nothing to queue (trash since 1.21.0).
+		if ( 'spam' === $comment_approved || 'trash' === $comment_approved ) {
 			return;
 		}
 
