@@ -1029,10 +1029,10 @@ class QueueTest extends WP_UnitTestCase {
 
 	public function test_plugin_own_spam_verdict_does_not_double_count_the_ip() {
 		update_option( 'spamanvil_ip_blocking_enabled', '1' );
-		update_option( 'spamanvil_ip_block_threshold', 2 );
+		update_option( 'spamanvil_ip_block_threshold', 1 ); // One counted attempt would block.
 		$comment_id = self::factory()->comment->create( array(
 			'comment_approved'  => '0',
-			'comment_author_IP' => '203.0.113.10',
+			'comment_author_IP' => '203.0.113.11',
 		) );
 
 		// process_single() records the attempt itself and runs under as_plugin().
@@ -1040,7 +1040,9 @@ class QueueTest extends WP_UnitTestCase {
 			$this->queue->on_comment_status_change( 'spam', 'unapproved', get_comment( $comment_id ) );
 		} );
 
-		global $wpdb;
-		$this->assertSame( 0, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}spamanvil_blocked_ips" ) );
+		$this->assertFalse(
+			( new SpamAnvil_IP_Manager() )->is_blocked( '203.0.113.11' ),
+			'The plugin\'s own transitions are counted in process_single(), not here.'
+		);
 	}
 }
